@@ -114,7 +114,7 @@ get_installed_version() {
 get_latest_version() {
   local api="https://api.hy2.io/v1/update?cver=installscript&plat=linux&arch=${ARCH}&chan=release&side=server"
   local resp
-  resp="$(wget -qO- --tries=2 --timeout=15 "${api}")" || return 1
+  resp="$(wget -qO- --tries=1 --timeout=8 "${api}")" || return 1
   if command -v jq >/dev/null 2>&1; then
     LATEST_VERSION="$(printf '%s' "${resp}" | jq -r '.lver // empty')"
   else
@@ -123,25 +123,29 @@ get_latest_version() {
   [[ "${LATEST_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] || return 1
 }
 
+# 下载内核：HTTP 成功 + version 可执行双重校验，主源失败或校验不过自动回退备用源
 download_binary() {
   local dest="$1"
   local primary="https://download.hysteria.network/app/latest/hysteria-linux-${ARCH}"
   local fallback="https://github.com/apernet/hysteria/releases/download/app/${LATEST_VERSION}/hysteria-linux-${ARCH}"
-  local tmp="${dest}.new.$$"
+  local tmp="${dest}.tmp.$$"
+  local ok="no"
 
-  info "下载内核 ${LATEST_VERSION} (${ARCH})..."
-  if ! wget -O "${tmp}" "${primary}"; then
-    warn "官方 CDN 下载失败，尝试 GitHub Releases..."
-    if ! wget -O "${tmp}" "${fallback}"; then
-      rm -f "${tmp}"
-      die "主源与备用源均下载失败，请检查服务器出站网络。"
+  info "下载内核 ${LATEST_VERSION:-latest} (${ARCH})..."
+  if wget -O "${tmp}" "${primary}" 2>/dev/null; then
+    chmod 755 "${tmp}"
+    [[ -s "${tmp}" ]] && "${tmp}" version >/dev/null 2>&1 && ok="yes"
+  fi
+  if [[ "${ok}" == "no" ]]; then
+    warn "官方 CDN 不可用或校验失败，尝试 GitHub Releases..."
+    if [[ -n "${LATEST_VERSION}" ]] && wget -O "${tmp}" "${fallback}" 2>/dev/null; then
+      chmod 755 "${tmp}"
+      [[ -s "${tmp}" ]] && "${tmp}" version >/dev/null 2>&1 && ok="yes"
     fi
   fi
-
-  chmod 755 "${tmp}"
-  if [[ ! -s "${tmp}" ]] || ! "${tmp}" version >/dev/null 2>&1; then
+  if [[ "${ok}" != "yes" ]]; then
     rm -f "${tmp}"
-    die "下载的内核校验失败（非有效可执行文件），已保留原文件。"
+    die "内核下载或校验失败（主源与备用源均未通过），原服务未受影响。"
   fi
   mv -f "${tmp}" "${dest}"
 }
@@ -267,10 +271,10 @@ generate_client_files() {
 proxies:
   - name: Hysteria2
     type: hysteria2
-    server: ${CLASH_HOST}
+    server: $(yaml_quote "${CLASH_HOST}")
     port: ${CONN_PORT}
-    password: ${PASSWORD}
-    sni: ${SNI}
+    password: $(yaml_quote "${PASSWORD}")
+    sni: $(yaml_quote "${SNI}")
     skip-cert-verify: ${skip_verify}
 proxy-groups:
   - name: auto
@@ -363,6 +367,12 @@ read_cert() {
       EMAIL="$(openssl rand -hex 4)@example.com"
     fi
     choice="$(prompt 'ACME 验证方式 [1=HTTP-01(默认,需放行80端口) / 2=Cloudflare DNS-01]: ')"
+    if [[ "${DOMAIN}" == \** ]]; then
+      warn "通配符域名只能使用 DNS-01，已自动切换。"
+      choice="2"
+    elif [[ "${choice}" != "2" ]] && port_in_use 80; then
+      warn "检测到 80 端口已被占用，HTTP-01 会申请失败，建议改用 DNS-01。"
+    fi
     if [[ "${choice}" == "2" ]]; then
       ACME_TYPE="dns"
       while true; do
@@ -384,7 +394,7 @@ read_cert() {
     info "生成 ECDSA P-256 自签名证书 (CN=${CERT_DOMAIN})..."
     openssl req -x509 -nodes -newkey ec:<(openssl ecparam -name prime256v1) \
       -keyout "${KEY_FILE}" -out "${CERT_FILE}" \
-      -subj "/CN=${CERT_DOMAIN}" -days 3650 >/dev/null 2>&1
+      -subj "/CN=${CERT_DOMAIN}" -days 3650 >/dev/null 2>&1 || die "自签名证书生成失败。"
     chmod 600 "${KEY_FILE}"
     chmod 644 "${CERT_FILE}"
 
@@ -457,6 +467,7 @@ install_shortcut() {
   else
     self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
   fi
+  [[ "${self}" == "${SHORTCUT}" ]] && return 0
   cp -f "${self}" "${SHORTCUT}"
   chmod 755 "${SHORTCUT}"
 }
@@ -485,22 +496,7 @@ do_install() {
   read_port_hop
 
   # 下载内核到临时文件，校验通过后才替换，避免中断导致服务不可用
-  if [[ -z "${LATEST_VERSION}" ]]; then
-    local tmp="${BIN_PATH}.new.$$"
-    info "下载官方 latest 内核..."
-    if ! wget -O "${tmp}" "https://download.hysteria.network/app/latest/hysteria-linux-${ARCH}"; then
-      rm -f "${tmp}"
-      die "下载内核失败。"
-    fi
-    chmod 755 "${tmp}"
-    if [[ ! -s "${tmp}" ]] || ! "${tmp}" version >/dev/null 2>&1; then
-      rm -f "${tmp}"
-      die "下载的内核校验失败。"
-    fi
-    mv -f "${tmp}" "${BIN_PATH}"
-  else
-    download_binary "${BIN_PATH}"
-  fi
+  download_binary "${BIN_PATH}"
 
   generate_config
   write_service
@@ -523,6 +519,7 @@ do_install() {
     URI_PORT="${PORT}"
   fi
 
+  generate_client_files >/dev/null
   info "配置已写入 ${INSTALL_DIR}/config.yaml"
   info "服务状态：运行中（开机自启已启用）"
   echo "------------------------------------------------------------"
@@ -530,7 +527,7 @@ do_install() {
   cat "${INSTALL_DIR}/clash-mate.yaml"
   echo "------------------------------------------------------------"
   echo "Hysteria2 分享链接（${INSTALL_DIR}/neko.txt）："
-  generate_client_files
+  cat "${INSTALL_DIR}/neko.txt"
   echo "------------------------------------------------------------"
   info "安装完成。常用命令：hy2（管理菜单）、systemctl status hysteria.service"
 }
@@ -580,18 +577,7 @@ do_update() {
 
   # 下载到临时文件并校验，保留旧二进制用于回滚
   local tmp="${BIN_PATH}.new.$$"
-  local primary="https://download.hysteria.network/app/latest/hysteria-linux-${ARCH}"
-  local fallback="https://github.com/apernet/hysteria/releases/download/app/${LATEST_VERSION}/hysteria-linux-${ARCH}"
-  info "下载新内核..."
-  if ! wget -O "${tmp}" "${primary}"; then
-    warn "主源失败，尝试 GitHub Releases..."
-    wget -O "${tmp}" "${fallback}" || { rm -f "${tmp}"; die "下载失败，原服务未受影响。"; }
-  fi
-  chmod 755 "${tmp}"
-  if [[ ! -s "${tmp}" ]] || ! "${tmp}" version >/dev/null 2>&1; then
-    rm -f "${tmp}"
-    die "新内核校验失败，原服务未受影响。"
-  fi
+  download_binary "${tmp}"
 
   local had_service="no"
   service_exists && had_service="yes"
@@ -643,7 +629,8 @@ do_self_update() {
     die "远端脚本内容或语法校验失败，已保留本地版本。"
   fi
   chmod 755 "${tmp}"
-  cp -f "${tmp}" "${SHORTCUT}"
+  cp -f "${tmp}" "${SHORTCUT}.new.$$"
+  mv -f "${SHORTCUT}.new.$$" "${SHORTCUT}"
   local self
   self="$(readlink -f "$0" 2>/dev/null || true)"
   if [[ -n "${self}" && "${self}" != "${SHORTCUT}" && -f "${self}" && -w "${self}" ]]; then
